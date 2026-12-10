@@ -24,6 +24,14 @@ from torch import nn
 
 import rlinf.algorithms  # noqa: F401
 from rlinf.algorithms.expert import build_expert_model_config
+from rlinf.algorithms.kl_clip import (
+    BEHAVIOR_TRANSITION_MEAN,
+    BEHAVIOR_TRANSITION_STD,
+    KLClip,
+    finalize_kl_clip_metrics,
+    require_transition_stats,
+    transition_kl,
+)
 from rlinf.algorithms.registry import calculate_adv_and_returns, policy_loss
 from rlinf.algorithms.utils import (
     build_policy_loss_kwargs,
@@ -106,6 +114,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         Worker.__init__(self)
         super().__init__(cfg.actor, self._world_size, self._rank)
         self.cfg = cfg
+        self._kl_clip_target = cfg.algorithm.get("kl_clip_target")
         self._pool_env_names: list[str | None] = []
         self._env_group_name = cfg.env.group_name
         self._rollout_group_name = cfg.rollout.group_name
@@ -209,6 +218,8 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             model_dict = torch.load(self.cfg.runner.ckpt_path)
             model.load_state_dict(model_dict)
 
+        if self._kl_clip_target is not None:
+            require_transition_stats(model)
         return model
 
     def get_rollout_state_dict(self) -> dict:
@@ -973,6 +984,11 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         self._order_training_batch()
 
         metrics = {}
+        kl_clip = (
+            KLClip(self._kl_clip_target, self.device)
+            if self._kl_clip_target is not None
+            else None
+        )
         if self.cfg.algorithm.get("recompute_logprobs", False):
             for pool, env_name in zip(
                 self.rollout_batches, self._pool_env_names, strict=True
@@ -995,6 +1011,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                         is_last=(idx + 1) == len(micro_batch_entries),
                         global_batch_rows=global_batch_rows,
                         env_name=env_name,
+                        kl_clip=kl_clip,
                     )
                     # avoid gpu memory leak
                     micro_batch_entries[idx] = None
@@ -1011,9 +1028,13 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         clear_memory()
         explained_variance_stats = pop_critic_explained_variance_stats(metrics)
         mean_metric_dict = {key: np.mean(value) for key, value in metrics.items()}
+        if kl_clip is not None:
+            mean_metric_dict.update(kl_clip.totals())
         mean_metric_dict = all_reduce_dict(
             mean_metric_dict, op=torch.distributed.ReduceOp.AVG
         )
+        if kl_clip is not None:
+            finalize_kl_clip_metrics(mean_metric_dict)
         if explained_variance_stats:
             reduced_stats = all_reduce_dict(
                 explained_variance_stats, op=torch.distributed.ReduceOp.SUM
@@ -1032,6 +1053,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         is_last: bool,
         global_batch_rows: int | None = None,
         env_name: str | None = None,
+        kl_clip: KLClip | None = None,
     ) -> None:
         """Accumulate the gradient of one micro-batch.
 
@@ -1042,6 +1064,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             global_batch_rows: Rows in the global batch; defaults to
                 ``gradient_accumulation`` micro-batches of this size.
             env_name: Optional ``actor.model.envs`` key for this micro-batch.
+            kl_clip: Adaptive ratio clipping state for this training round.
         """
         micro_batch_rows = micro_batch["prev_logprobs"].shape[0]
         if global_batch_rows is None:
@@ -1059,6 +1082,12 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         kwargs: dict[str, Any] = {}
         if env_name is not None:
             kwargs["env_name"] = env_name
+        if kl_clip is not None:
+            behavior_stats = {
+                "mean": forward_inputs.pop(BEHAVIOR_TRANSITION_MEAN),
+                "std": forward_inputs.pop(BEHAVIOR_TRANSITION_STD),
+            }
+            kwargs["return_transition_stats"] = True
         if SupportedModel(self.cfg.actor.model.model_type) in [
             SupportedModel.OPENVLA,
             SupportedModel.OPENVLA_OFT,
@@ -1133,6 +1162,11 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 "log_logprob_diagnostics", False
             ),
         )
+        if kl_clip is not None:
+            loss_kwargs["ppo_conditional_kl"] = transition_kl(
+                behavior_stats, output_dict["transition_stats"]
+            )
+            loss_kwargs["kl_clip"] = kl_clip
 
         loss, metrics_data = policy_loss(**loss_kwargs)
         entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
