@@ -555,14 +555,28 @@ class EmbodiedEnvToolWorker(ToolWorker):
                 if isinstance(self._robodojo_cfg, DictConfig)
                 else dict(self._robodojo_cfg or {})
             )
+            suite = str(self.cfg.get("data", {}).get("task_suite_name", "")).strip()
             raw_tasks = rd_cfg.get("tasks")
+            raw_layout_sets = rd_cfg.get("layout_sets")
             if not raw_tasks:
-                suite = str(self.cfg.get("data", {}).get("task_suite_name", ""))
-                raw_tasks = [t.strip() for t in suite.split(",") if t.strip()] or [
-                    "put_bottles_into_dustbin"
-                ]
+                if suite.lower() == "pickup_align_all":
+                    raw_tasks = ["general_pickup", "align_blocks"]
+                    if raw_layout_sets is None:
+                        raw_layout_sets = [0, 1, 2]
+                else:
+                    raw_tasks = [t.strip() for t in suite.split(",") if t.strip()] or [
+                        "put_bottles_into_dustbin"
+                    ]
             elif isinstance(raw_tasks, str):
                 raw_tasks = [t.strip() for t in raw_tasks.split(",") if t.strip()]
+            if raw_layout_sets is None:
+                layout_sets = [0, 1, 2] if suite.lower() == "pickup_align_all" else [0]
+            elif isinstance(raw_layout_sets, str):
+                layout_sets = [
+                    int(s.strip()) for s in raw_layout_sets.split(",") if s.strip()
+                ]
+            else:
+                layout_sets = [int(s) for s in raw_layout_sets]
             gpu_ids = _parse_egl_device_ids(rd_cfg.get("gpu_ids", None))
             if not gpu_ids:
                 gpu_ids = [0]
@@ -574,8 +588,10 @@ class EmbodiedEnvToolWorker(ToolWorker):
             )
             pool = RoboDojoGroupCohortPool(
                 tasks=list(raw_tasks),
+                layout_sets=layout_sets,
                 gpu_ids=gpu_ids,
                 cohorts_per_gpu=int(rd_cfg.get("cohorts_per_gpu", 4)),
+                num_cohorts=rd_cfg.get("num_cohorts", None),
                 cohort_size=cohort_size,
                 assets_path=rd_cfg.get("assets_path"),
                 save_dir=str(rd_cfg.get("save_dir", "/tmp/rlinf_robodojo_cohorts")),
@@ -584,6 +600,7 @@ class EmbodiedEnvToolWorker(ToolWorker):
                 use_mps=bool(rd_cfg.get("use_mps", False)),
                 png_compress_level=int(rd_cfg.get("png_compress_level", 1)),
                 eager_reset=bool(rd_cfg.get("eager_reset", False)),
+                step_coalesce_s=rd_cfg.get("step_coalesce_s", 0.5),
             )
             await pool.start()
             self._robodojo_pool = pool
@@ -641,13 +658,22 @@ class EmbodiedEnvToolWorker(ToolWorker):
                 success=False,
                 result=f"session {request.session_id!r} already exists",
             )
-        if not slot_acquired and self._semaphore is not None:
-            await self._semaphore.acquire()
         spec = dict(request.tool_args or {})
         use_robodojo_pool = (
             self._backend_factory is None
             and str(spec.get("embodiment", "libero")).lower() == "robodojo"
         )
+        holds_semaphore = False
+        if use_robodojo_pool:
+            # RoboDojo concurrency is bounded by its own per-bucket cohort pool;
+            # holding the trajectory-level semaphore while waiting for a cohort
+            # starves sibling trajectories and idle buckets.
+            if slot_acquired and self._semaphore is not None:
+                self._semaphore.release()
+        else:
+            if not slot_acquired and self._semaphore is not None:
+                await self._semaphore.acquire()
+            holds_semaphore = self._semaphore is not None
         backend: Any = None
         try:
             if use_robodojo_pool:
@@ -668,7 +694,7 @@ class EmbodiedEnvToolWorker(ToolWorker):
                     await self._run_in_executor(backend.close)
                 except Exception:
                     pass
-            if self._semaphore is not None:
+            if holds_semaphore and self._semaphore is not None:
                 self._semaphore.release()
             self.log_error(
                 f"EmbodiedEnvToolWorker session_start failed for "
@@ -735,7 +761,7 @@ class EmbodiedEnvToolWorker(ToolWorker):
                 f"{request.session_id}: {exc!r}"
             )
         finally:
-            if self._semaphore is not None:
+            if not is_robodojo and self._semaphore is not None:
                 self._semaphore.release()
         return ToolChannelResponse(success=True, result={"closed": True})
 

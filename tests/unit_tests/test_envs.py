@@ -900,12 +900,30 @@ def test_robodojo_embodied_dataset_prompt_and_tool_worker_contract():
     )
     assert len(ds) == 6
     assert ds[0].meta["task_name"] == "put_bottles_into_dustbin"
+    assert ds[0].meta["layout_set"] == 0
     assert ds[3].meta["task_name"] == "organize_table"
     assert ds[3].meta["layout_id"] == 0
+
+    pa_ds = EmbodiedTaskDataset(
+        task_suite_name="pickup_align_all",
+        embodiment="robodojo",
+    )
+    assert len(pa_ds) == 328
+    pa_keys = {
+        (item.meta["task_name"], item.meta["layout_set"], item.meta["layout_id"])
+        for item in (pa_ds[i] for i in range(len(pa_ds)))
+    }
+    assert ("general_pickup", 0, 29) not in pa_keys
+    assert ("general_pickup", 1, 5) not in pa_keys
+    assert ("general_pickup", 2, 54) in pa_keys
+    assert ("align_blocks", 0, 0) in pa_keys
+    assert ("align_blocks", 2, 54) in pa_keys
 
     prompt = system_prompt("put bottles into dustbin", ROBODOJO_SCHEMA)
     assert "roll -1.57, pitch 0, yaw 1.57" in prompt
     assert "+x points forward" in prompt
+    assert "Unless the task is to end up holding something" in prompt
+    assert "Answer format:" in prompt
 
     zero_action = {
         "left_arm": {
@@ -1101,5 +1119,340 @@ def test_robodojo_embodied_dataset_prompt_and_tool_worker_contract():
         assert sh_stats["completed_groups"] == 2
         assert sh_stats["completed_steps"] == 2
         shard_pool.stop()
+
+        # Verify (task_name, layout_set) cohort routing and bucket capacity validation.
+        with pytest.raises(ValueError, match="requires at least 6 cohorts"):
+            RoboDojoGroupCohortPool(
+                tasks=["general_pickup", "align_blocks"],
+                layout_sets=[0, 1, 2],
+                gpu_ids=[0],
+                cohorts_per_gpu=4,
+                cohort_size=2,
+                actor_factory=lambda *args: TinyActor(),
+            )
+        seen_buckets: list[tuple[str, int]] = []
+        bucket_actors: dict[tuple[str, int], TinyActor] = {}
+
+        def _bucket_factory(task_name, gpu_id, cohort_size, cfg):
+            del gpu_id, cohort_size
+            key = (task_name, int(cfg["layout_set"]))
+            seen_buckets.append(key)
+            actor = TinyActor()
+            bucket_actors[key] = actor
+            return actor
+
+        multi_pool = RoboDojoGroupCohortPool(
+            tasks=["general_pickup", "align_blocks"],
+            layout_sets=[0, 1, 2],
+            gpu_ids=[0],
+            cohorts_per_gpu=6,
+            cohort_size=2,
+            actor_factory=_bucket_factory,
+        )
+        await multi_pool.start()
+        assert set(seen_buckets) == {
+            ("general_pickup", 0),
+            ("general_pickup", 1),
+            ("general_pickup", 2),
+            ("align_blocks", 0),
+            ("align_blocks", 1),
+            ("align_blocks", 2),
+        }
+
+        async def _open_bucket(group_id: int, task_name: str, layout_set: int):
+            async def _slot(s: int):
+                sid = f"b_g{group_id}_s{s}"
+                await multi_pool.open_session(
+                    sid,
+                    {
+                        "task_name": task_name,
+                        "layout_set": layout_set,
+                        "group_id": group_id,
+                        "group_size": 2,
+                        "layout_id": s,
+                    },
+                )
+                await multi_pool.step_session(sid, zero_action)
+                await multi_pool.close_session(sid)
+
+            await asyncio.gather(_slot(0), _slot(1))
+
+        await asyncio.gather(
+            _open_bucket(201, "general_pickup", 2),
+            _open_bucket(202, "align_blocks", 1),
+        )
+        assert multi_pool.get_stats()["completed_groups"] == 2
+        multi_pool.stop()
+
+    asyncio.run(_run())
+
+
+def test_robodojo_async_coalesced_step_does_not_block_on_straggler():
+    import asyncio
+    import time
+
+    import numpy as np
+
+    from rlinf.agents.embodied.robodojo_cohort_pool import RoboDojoGroupCohortPool
+
+    zero_action = {
+        "left_arm": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "roll": 0.0,
+            "pitch": 0.0,
+            "yaw": 0.0,
+        },
+        "right_arm": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "roll": 0.0,
+            "pitch": 0.0,
+            "yaw": 0.0,
+        },
+        "left_gripper": {"width": 0.0},
+        "right_gripper": {"width": 0.0},
+    }
+    img = np.zeros((4, 4, 3), dtype=np.uint8)
+
+    class AsyncTrackingActor:
+        def __init__(self, num_envs: int):
+            self.num_envs = num_envs
+            self.step_masks: list[list[bool]] = []
+            self.turns_taken = [0] * num_envs
+
+        def reset_macro(self, seeds):
+            self.turns_taken = [0] * self.num_envs
+            return [
+                {
+                    "state": zero_action,
+                    "images": [img, img, img],
+                    "instruction": "align blocks",
+                    "done": False,
+                    "reward": 0.0,
+                    "success": False,
+                    "outcome": None,
+                    "native_steps": 0,
+                }
+                for _ in seeds
+            ]
+
+        def step_macro(self, actions):
+            self.step_masks.append([a is not None for a in actions])
+            out = []
+            for i, act in enumerate(actions):
+                if act is not None:
+                    self.turns_taken[i] += 1
+                done = self.turns_taken[i] >= 2
+                out.append(
+                    {
+                        "state": zero_action,
+                        "images": None if (done or act is None) else [img, img, img],
+                        "instruction": "align blocks",
+                        "done": done,
+                        "reward": 1.0 if done else 0.0,
+                        "success": done,
+                        "outcome": "done"
+                        if done
+                        else ("skipped" if act is None else "reached"),
+                        "native_steps": 0 if act is None else 2,
+                    }
+                )
+            return out
+
+        def close(self, clear_cache=False):
+            del clear_cache
+
+    actor = AsyncTrackingActor(4)
+
+    async def _run():
+        pool = RoboDojoGroupCohortPool(
+            tasks=["align_blocks"],
+            gpu_ids=[0],
+            cohorts_per_gpu=1,
+            cohort_size=4,
+            step_coalesce_s=0.02,
+            actor_factory=lambda *args: actor,
+        )
+        await pool.start()
+        fast_done_at: list[float] = []
+        straggler_step_started_at: list[float] = []
+
+        async def _drive(slot: int):
+            sid = f"g1_s{slot}"
+            await pool.open_session(
+                sid,
+                {
+                    "task_name": "align_blocks",
+                    "group_id": 1,
+                    "group_size": 4,
+                    "layout_id": slot,
+                },
+            )
+            try:
+                if slot == 3:
+                    # Slow straggler thinks much longer than the coalesce window.
+                    await asyncio.sleep(0.15)
+                    straggler_step_started_at.append(time.monotonic())
+                for _ in range(2):
+                    res = await pool.step_session(sid, zero_action)
+                    if res["done"]:
+                        break
+                if slot != 3:
+                    fast_done_at.append(time.monotonic())
+            finally:
+                await pool.close_session(sid)
+
+        await asyncio.gather(*(_drive(s) for s in range(4)))
+        assert len(fast_done_at) == 3
+        assert len(straggler_step_started_at) == 1
+        # Fast slots finished both turns before the straggler even submitted turn 0.
+        assert max(fast_done_at) < straggler_step_started_at[0]
+        assert any(mask == [True, True, True, False] for mask in actor.step_masks)
+        assert pool.get_stats()["completed_groups"] == 1
+        pool.stop()
+
+    asyncio.run(_run())
+
+
+def test_robodojo_tool_worker_does_not_starve_idle_buckets_on_semaphore():
+    import asyncio
+
+    import numpy as np
+
+    from rlinf.agents.embodied.env_tool_worker import EmbodiedEnvToolWorker
+    from rlinf.agents.embodied.robodojo_cohort_pool import RoboDojoGroupCohortPool
+    from rlinf.agents.tool_call.schema import ToolChannelRequest
+
+    zero_action = {
+        "left_arm": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "roll": 0.0,
+            "pitch": 0.0,
+            "yaw": 0.0,
+        },
+        "right_arm": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "roll": 0.0,
+            "pitch": 0.0,
+            "yaw": 0.0,
+        },
+        "left_gripper": {"width": 0.0},
+        "right_gripper": {"width": 0.0},
+    }
+    img = np.zeros((4, 4, 3), dtype=np.uint8)
+
+    class SimpleActor:
+        def reset_macro(self, seeds):
+            return [
+                {
+                    "state": zero_action,
+                    "images": [img, img, img],
+                    "instruction": "task",
+                    "done": False,
+                    "reward": 0.0,
+                    "success": False,
+                    "outcome": None,
+                    "native_steps": 0,
+                }
+                for _ in seeds
+            ]
+
+        def step_macro(self, actions):
+            return [
+                {
+                    "state": zero_action,
+                    "images": None,
+                    "instruction": "task",
+                    "done": True,
+                    "reward": 1.0,
+                    "success": True,
+                    "outcome": "done",
+                    "native_steps": 1,
+                }
+                for _ in actions
+            ]
+
+        def close(self, clear_cache=False):
+            del clear_cache
+
+    async def _run():
+        cfg = OmegaConf.create(
+            {
+                "algorithm": {"group_size": 2},
+                "data": {"task_suite_name": "general_pickup,align_blocks"},
+                "tools": {"embodied_env": {"max_concurrent_envs": 4}},
+            }
+        )
+        worker = EmbodiedEnvToolWorker.__new__(EmbodiedEnvToolWorker)
+        worker.cfg = cfg
+        worker._backend_factory = None
+        worker._robodojo_cfg = None
+        worker._robodojo_pool = RoboDojoGroupCohortPool(
+            tasks=["general_pickup", "align_blocks"],
+            layout_sets=[0],
+            gpu_ids=[0],
+            cohorts_per_gpu=2,
+            cohort_size=2,
+            actor_factory=lambda *args: SimpleActor(),
+        )
+        await worker._robodojo_pool.start()
+        worker._robodojo_pool_lock = asyncio.Lock()
+        worker._robodojo_sessions = set()
+        worker._sessions = {}
+        # Capacity 4 < 3 groups x 2 slots = 6; previously bucket contention on
+        # general_pickup consumed all 4 permits and starved align_blocks.
+        worker._semaphore = asyncio.Semaphore(4)
+        worker._worker_route_key = "worker-0"
+
+        release_busy = asyncio.Event()
+        busy_opened = asyncio.Event()
+
+        async def _run_group(gid: int, task_name: str, hold: bool):
+            async def _slot(s: int):
+                sid = f"sem_g{gid}_s{s}"
+                await worker._semaphore.acquire()
+                resp = await worker.handle_request(
+                    ToolChannelRequest(
+                        session_id=sid,
+                        request_type="session_start",
+                        tool_args={
+                            "embodiment": "robodojo",
+                            "task_name": task_name,
+                            "layout_set": 0,
+                            "group_id": gid,
+                            "group_size": 2,
+                            "layout_id": s,
+                        },
+                    ),
+                    slot_acquired=True,
+                )
+                assert resp.success
+                if hold:
+                    busy_opened.set()
+                    await release_busy.wait()
+                await worker.handle_request(
+                    ToolChannelRequest(session_id=sid, request_type="session_end")
+                )
+
+            await asyncio.gather(_slot(0), _slot(1))
+
+        g_busy = asyncio.create_task(_run_group(1, "general_pickup", hold=True))
+        await busy_opened.wait()
+        # Queue a second group on the busy bucket; it must not block the idle bucket.
+        g_queued = asyncio.create_task(_run_group(2, "general_pickup", hold=False))
+        await asyncio.sleep(0.02)
+        await asyncio.wait_for(_run_group(3, "align_blocks", hold=False), timeout=1.0)
+        release_busy.set()
+        await asyncio.gather(g_busy, g_queued)
+        assert worker._robodojo_pool.get_stats()["completed_groups"] == 3
+        assert worker._semaphore._value == 4
+        worker._robodojo_pool.stop()
 
     asyncio.run(_run())

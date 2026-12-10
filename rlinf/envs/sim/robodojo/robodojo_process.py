@@ -18,7 +18,14 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import os
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -32,6 +39,7 @@ from omegaconf import DictConfig, OmegaConf
 __all__ = [
     "UNSTABLE_RESET_ATTEMPTS",
     "RoboDojoCohortProcess",
+    "SubprocessRoboDojoCohortClient",
     "build_robodojo_runtime_env_vars",
     "build_robodojo_task_config",
     "create_curobo_configs",
@@ -154,11 +162,8 @@ def build_robodojo_task_config(task_config: dict | DictConfig) -> dict[str, Any]
     return resolved
 
 
-@ray.remote(
-    num_cpus=0, num_gpus=0, max_concurrency=1, max_restarts=0, max_task_retries=0
-)
-class RoboDojoCohortProcess:
-    """Own one in-process RoboDojo ``CohortEnv`` on a synchronous Ray actor's main thread."""
+class _RoboDojoCohortCore:
+    """In-process RoboDojo ``CohortEnv`` wrapper shared by Ray and subprocess workers."""
 
     def __init__(
         self,
@@ -250,3 +255,267 @@ class RoboDojoCohortProcess:
             self._png_executor.shutdown(wait=False)
         finally:
             self.cohort.close(clear_cache)
+
+
+@ray.remote(
+    num_cpus=0, num_gpus=0, max_concurrency=1, max_restarts=0, max_task_retries=0
+)
+class RoboDojoCohortProcess(_RoboDojoCohortCore):
+    """Own one in-process RoboDojo ``CohortEnv`` on a synchronous Ray actor's main thread."""
+
+
+_HEADER_STRUCT = struct.Struct("!Q")
+
+
+def _send_json_frame(sock: socket.socket, payload: Any) -> None:
+    data = json.dumps(payload).encode("utf-8")
+    sock.sendall(_HEADER_STRUCT.pack(len(data)) + data)
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("RoboDojo cohort subprocess closed RPC socket")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _recv_json_frame(sock: socket.socket) -> Any:
+    (length,) = _HEADER_STRUCT.unpack(_recv_exact(sock, _HEADER_STRUCT.size))
+    return json.loads(_recv_exact(sock, length).decode("utf-8"))
+
+
+class SubprocessRoboDojoCohortClient:
+    """Spawn a RoboDojo cohort in an external Python interpreter over Unix socket JSON RPC.
+
+    Used when Isaac Sim / RoboDojo lives in a separate Python interpreter (e.g. Python 3.11)
+    from the RLinf training cluster (e.g. Python 3.12), where Ray cannot spawn cross-version
+    actors in the same cluster.
+    """
+
+    def __init__(
+        self,
+        python_executable: str,
+        task_config: dict[str, Any],
+        num_envs: int,
+        env_seeds: list[int],
+        env_vars: dict[str, str],
+        log_path: Path,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._closed = False
+        self._log_path = Path(log_path)
+        self._log_path.parent.mkdir(parents=True, exist_ok=True)
+        parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        os.set_inheritable(child_sock.fileno(), True)
+        self._sock: socket.socket | None = parent_sock
+        self._log_file = self._log_path.open("wb")
+        env = {**os.environ, **env_vars}
+        # Never leak parent training venv LD_PRELOAD/LD_LIBRARY_PATH (e.g. CUDA 13
+        # torch_memory_saver) into an external Isaac Sim Python interpreter.
+        env.pop("LD_PRELOAD", None)
+        if "LD_LIBRARY_PATH" in env:
+            parent_prefix = str(Path(sys.executable).resolve().parent.parent)
+            filtered = [
+                p
+                for p in env["LD_LIBRARY_PATH"].split(":")
+                if p and parent_prefix not in p
+            ]
+            if filtered:
+                env["LD_LIBRARY_PATH"] = ":".join(filtered)
+            else:
+                env.pop("LD_LIBRARY_PATH", None)
+        try:
+            self._proc = subprocess.Popen(
+                [
+                    str(python_executable),
+                    "-m",
+                    "rlinf.envs.sim.robodojo.robodojo_process",
+                    "--rpc-fd",
+                    str(child_sock.fileno()),
+                ],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=self._log_file,
+                stderr=subprocess.STDOUT,
+                pass_fds=(child_sock.fileno(),),
+                start_new_session=True,
+            )
+        finally:
+            child_sock.close()
+        self._init_payload = {
+            "task_config": task_config,
+            "num_envs": int(num_envs),
+            "env_seeds": [int(s) for s in env_seeds],
+        }
+        self._ready_sent = False
+
+    def _call(self, method: str, payload: Any = None, timeout_s: float = 300.0) -> Any:
+        with self._lock:
+            if self._sock is None:
+                raise RuntimeError("RoboDojo cohort subprocess is closed")
+            self._sock.settimeout(timeout_s)
+            try:
+                _send_json_frame(self._sock, {"method": method, "payload": payload})
+                resp = _recv_json_frame(self._sock)
+            except socket.timeout as exc:
+                raise TimeoutError(
+                    f"RoboDojo cohort subprocess timed out in {method} after "
+                    f"{timeout_s:.0f}s ({self._log_path})"
+                ) from exc
+            finally:
+                if self._sock is not None:
+                    self._sock.settimeout(None)
+            if not resp.get("ok"):
+                raise RuntimeError(
+                    f"RoboDojo cohort subprocess error ({self._log_path}): "
+                    f"{resp.get('error', 'unknown error')}"
+                )
+            return resp.get("result")
+
+    def ready(self) -> None:
+        if not self._ready_sent:
+            self._ready_sent = True
+            self._call("init", self._init_payload, timeout_s=600.0)
+
+    def reset_macro(
+        self,
+        env_seeds: list[int] | None = None,
+        *,
+        encode_png_compress_level: int = 1,
+    ) -> list[dict[str, Any]]:
+        return self._call(
+            "reset_macro",
+            {
+                "env_seeds": env_seeds,
+                "encode_png_compress_level": int(encode_png_compress_level),
+            },
+        )
+
+    def step_macro(
+        self,
+        actions: list[dict[str, dict[str, float]] | None],
+        *,
+        encode_png_compress_level: int = 1,
+    ) -> list[dict[str, Any]]:
+        return self._call(
+            "step_macro",
+            {
+                "actions": actions,
+                "encode_png_compress_level": int(encode_png_compress_level),
+            },
+        )
+
+    def close(self, clear_cache: bool = False) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._sock is not None and self._proc.poll() is None:
+                self._sock.settimeout(5.0)
+                _send_json_frame(
+                    self._sock,
+                    {"method": "close", "payload": {"clear_cache": bool(clear_cache)}},
+                )
+                try:
+                    _recv_json_frame(self._sock)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+            self._sock = None
+        if self._proc.poll() is None:
+            try:
+                self._proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self._proc.pid, signal.SIGTERM)
+                    self._proc.wait(timeout=3.0)
+                except Exception:
+                    try:
+                        os.killpg(self._proc.pid, signal.SIGKILL)
+                    except Exception:
+                        pass
+        try:
+            self._log_file.close()
+        except Exception:
+            pass
+
+
+def _run_subprocess_cohort_server(rpc_fd: int) -> None:
+    sock = socket.socket(fileno=rpc_fd)
+    core: _RoboDojoCohortCore | None = None
+    try:
+        while True:
+            try:
+                req = _recv_json_frame(sock)
+            except EOFError:
+                break
+            method = req.get("method")
+            payload = req.get("payload") or {}
+            try:
+                if method == "init":
+                    core = _RoboDojoCohortCore(
+                        payload["task_config"],
+                        int(payload["num_envs"]),
+                        payload.get("env_seeds"),
+                    )
+                    _send_json_frame(sock, {"ok": True, "result": None})
+                elif method == "reset_macro":
+                    assert core is not None, "cohort not initialized"
+                    res = core.reset_macro(
+                        env_seeds=payload.get("env_seeds"),
+                        encode_png_compress_level=int(
+                            payload.get("encode_png_compress_level", 1)
+                        ),
+                    )
+                    _send_json_frame(sock, {"ok": True, "result": res})
+                elif method == "step_macro":
+                    assert core is not None, "cohort not initialized"
+                    res = core.step_macro(
+                        actions=payload["actions"],
+                        encode_png_compress_level=int(
+                            payload.get("encode_png_compress_level", 1)
+                        ),
+                    )
+                    _send_json_frame(sock, {"ok": True, "result": res})
+                elif method == "close":
+                    if core is not None:
+                        core.close(bool(payload.get("clear_cache", False)))
+                        core = None
+                    _send_json_frame(sock, {"ok": True, "result": None})
+                    break
+                else:
+                    _send_json_frame(
+                        sock, {"ok": False, "error": f"unknown method: {method!r}"}
+                    )
+            except Exception as exc:
+                _send_json_frame(
+                    sock, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                )
+    finally:
+        if core is not None:
+            try:
+                core.close(False)
+            except Exception:
+                pass
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--rpc-fd", type=int, required=True)
+    _args = parser.parse_args()
+    _run_subprocess_cohort_server(_args.rpc_fd)

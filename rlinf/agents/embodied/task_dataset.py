@@ -105,6 +105,18 @@ def build_libero_task_specs(
     return specs
 
 
+# MIT PEAR Stage 3 RoboDojo training set (pickup_align_all.json): 328 deterministic layouts
+# across layout_set 0/1/2, excluding unstable general_pickup layouts (set=0, id=29) and (set=1, id=5).
+ROBODOJO_PICKUP_ALIGN_LAYOUTS: tuple[tuple[str, int, tuple[int, ...]], ...] = (
+    ("general_pickup", 0, tuple(i for i in range(55) if i != 29)),
+    ("general_pickup", 1, tuple(i for i in range(55) if i != 5)),
+    ("general_pickup", 2, tuple(range(55))),
+    ("align_blocks", 0, tuple(range(55))),
+    ("align_blocks", 1, tuple(range(55))),
+    ("align_blocks", 2, tuple(range(55))),
+)
+
+
 def build_robodojo_task_specs(
     task_suite_name: str,
     *,
@@ -113,8 +125,42 @@ def build_robodojo_task_specs(
     specific_reset_id: Optional[int] = None,
     embodiment: str = "robodojo",
 ) -> list[dict[str, Any]]:
-    """Enumerate ``(task_name, layout_id, reset_state_id)`` specs for RoboDojo."""
-    task_names = [t.strip() for t in str(task_suite_name).split(",") if t.strip()]
+    """Enumerate ``(task_name, layout_set, layout_id, reset_state_id)`` specs for RoboDojo."""
+    raw_suite = str(task_suite_name).strip()
+    if raw_suite.lower() == "pickup_align_all" and seeds_path is None:
+        task_index_by_name = {"general_pickup": 0, "align_blocks": 1}
+        specs: list[dict[str, Any]] = []
+        global_reset_id = 0
+        trial_counter: dict[str, int] = {}
+        for task_name, layout_set, layouts in ROBODOJO_PICKUP_ALIGN_LAYOUTS:
+            for layout_id in layouts:
+                trial_id = trial_counter.get(task_name, 0)
+                trial_counter[task_name] = trial_id + 1
+                reset_state_id = global_reset_id
+                global_reset_id += 1
+                if specific_reset_id is not None and reset_state_id != int(
+                    specific_reset_id
+                ):
+                    continue
+                specs.append(
+                    {
+                        "embodiment": embodiment,
+                        "task_name": task_name,
+                        "task_id": task_index_by_name[task_name],
+                        "trial_id": trial_id,
+                        "layout_set": int(layout_set),
+                        "layout_id": int(layout_id),
+                        "reset_state_id": reset_state_id,
+                    }
+                )
+        if not specs:
+            raise ValueError(
+                f"EmbodiedTaskDataset matched 0 RoboDojo episodes for "
+                f"task_suite_name={task_suite_name!r}, specific_reset_id={specific_reset_id!r}"
+            )
+        return specs
+
+    task_names = [t.strip() for t in raw_suite.split(",") if t.strip()]
     if not task_names:
         raise ValueError(
             f"RoboDojo task_suite_name must list at least one task, got {task_suite_name!r}"
@@ -129,7 +175,7 @@ def build_robodojo_task_specs(
             elif isinstance(entry, list):
                 seed_map[name] = [int(s) for s in entry]
 
-    specs: list[dict[str, Any]] = []
+    specs = []
     global_reset_id = 0
     for task_idx, task_name in enumerate(task_names):
         layouts = seed_map.get(task_name) or list(range(int(num_layouts_per_task)))
@@ -146,6 +192,7 @@ def build_robodojo_task_specs(
                     "task_name": task_name,
                     "task_id": task_idx,
                     "trial_id": trial_id,
+                    "layout_set": 0,
                     "layout_id": int(layout_id),
                     "reset_state_id": reset_state_id,
                 }
