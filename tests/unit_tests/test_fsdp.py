@@ -3318,6 +3318,7 @@ def test_multi_step_rollout_worker_init_worker_match_actor_precision(
         ("torch_device_type", "cpu"),
         ("device", 0),
         ("expert_model", None),
+        ("_collect_transition_stats", False),
         ("setup_sample_params", lambda: None),
     ):
         setattr(worker, attr, val)
