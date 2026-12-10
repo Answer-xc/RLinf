@@ -48,16 +48,24 @@ class EngineSessionManager:
         generate_timeout_s: float,
         keep_sessions_on_weight_sync: bool,
         log_warning: Callable[[str], None],
+        server_index: int = 0,
+        num_servers: int = 1,
     ) -> None:
         self._capacity = int(capacity)
         self._generate_timeout_s = float(generate_timeout_s)
         self._keep_sessions_on_weight_sync = bool(keep_sessions_on_weight_sync)
         self._log_warning = log_warning
+        self._server_index = max(0, int(server_index))
+        self._num_servers = max(1, int(num_servers))
 
         self._router_client: Optional[InferenceHTTPClient] = None
         self._engine_clients: list[InferenceHTTPClient] = []
         self._group_engine_idx: dict[int, int] = {}
         self._engine_active_groups: list[int] = []
+        self._engine_active_sessions: list[int] = []
+        self._group_active_sessions: dict[int, int] = {}
+        self._live_engine_sessions: dict[str, tuple[int, int]] = {}
+        self._engine_start_offset: int = 0
         self._discarded_groups: set[int] = set()
         self._retained_history_bytes: int = 0
 
@@ -81,6 +89,15 @@ class EngineSessionManager:
         self._router_client = router_client
         self._engine_clients = list(engine_clients)
         self._engine_active_groups = [0] * len(self._engine_clients)
+        self._engine_active_sessions = [0] * len(self._engine_clients)
+        self._group_active_sessions.clear()
+        self._live_engine_sessions.clear()
+        # Offset each server's tie-break start so multiple session servers
+        # prefer disjoint engine slices instead of piling onto rank 0.
+        n = len(self._engine_clients)
+        self._engine_start_offset = (
+            (self._server_index * n) // self._num_servers if n else 0
+        )
         self._group_engine_idx.clear()
         self._discarded_groups.clear()
 
@@ -93,6 +110,9 @@ class EngineSessionManager:
             )
         self._engine_clients = []
         self._engine_active_groups = []
+        self._engine_active_sessions = []
+        self._group_active_sessions.clear()
+        self._live_engine_sessions.clear()
         self._group_engine_idx.clear()
         self._discarded_groups.clear()
         self._router_client = None
@@ -105,28 +125,47 @@ class EngineSessionManager:
         """Forget a discard guard once its group record expires."""
         self._discarded_groups.discard(group_id)
 
+    def _decrement_active_session(self, group_id: int, idx: int) -> None:
+        if 0 <= idx < len(self._engine_active_sessions):
+            self._engine_active_sessions[idx] = max(
+                0, self._engine_active_sessions[idx] - 1
+            )
+        remaining = self._group_active_sessions.get(group_id, 0) - 1
+        if remaining > 0:
+            self._group_active_sessions[group_id] = remaining
+        else:
+            self._group_active_sessions.pop(group_id, None)
+
     def client_for_group(
         self, group_id: int, *, allow_pin: bool = True
     ) -> Optional[InferenceHTTPClient]:
         """Return the direct SGLang engine client pinned to ``group_id``.
 
         Assigns each new live group to the engine with the fewest active
-        groups and keeps it pinned there until released. Discarded groups or
-        lookups with ``allow_pin=False`` never create new pins or increment
-        active counts. Falls back to ``router_client`` when no direct engine
-        clients are configured.
+        sessions (breaking ties by active groups) and keeps it pinned there
+        until released. Discarded groups or lookups with ``allow_pin=False``
+        never create new pins or increment active counts. Falls back to
+        ``router_client`` when no direct engine clients are configured.
         """
         if self._engine_clients:
             if len(self._engine_active_groups) != len(self._engine_clients):
                 self._engine_active_groups = [0] * len(self._engine_clients)
+            if len(self._engine_active_sessions) != len(self._engine_clients):
+                self._engine_active_sessions = [0] * len(self._engine_clients)
             idx = self._group_engine_idx.get(group_id)
             if idx is not None:
                 return self._engine_clients[idx]
             if not allow_pin or group_id in self._discarded_groups:
                 return self._router_client
+            n = len(self._engine_clients)
+            start = self._engine_start_offset % n
             idx = min(
-                range(len(self._engine_clients)),
-                key=lambda i: self._engine_active_groups[i],
+                range(n),
+                key=lambda i: (
+                    self._engine_active_sessions[i],
+                    self._engine_active_groups[i],
+                    (i - start) % n,
+                ),
             )
             self._group_engine_idx[group_id] = idx
             self._engine_active_groups[idx] += 1
@@ -134,12 +173,25 @@ class EngineSessionManager:
         return self._router_client
 
     def release_group(self, group_id: int) -> None:
-        """Release ``group_id``'s engine pin and active-group load count."""
+        """Release ``group_id``'s engine pin and active-group/session load counts."""
         idx = self._group_engine_idx.pop(group_id, None)
         if idx is not None and 0 <= idx < len(self._engine_active_groups):
             self._engine_active_groups[idx] = max(
                 0, self._engine_active_groups[idx] - 1
             )
+        remaining = self._group_active_sessions.pop(group_id, 0)
+        if (
+            idx is not None
+            and remaining
+            and 0 <= idx < len(self._engine_active_sessions)
+        ):
+            self._engine_active_sessions[idx] = max(
+                0, self._engine_active_sessions[idx] - remaining
+            )
+        for sid in [
+            k for k, (gid, _) in self._live_engine_sessions.items() if gid == group_id
+        ]:
+            self._live_engine_sessions.pop(sid, None)
 
     def append_history(
         self,
@@ -175,25 +227,42 @@ class EngineSessionManager:
             raise RuntimeError(
                 f"No engine client available to open session for group {group_id}"
             )
+        idx = self._group_engine_idx.get(group_id)
+        reserved = idx is not None and 0 <= idx < len(self._engine_active_sessions)
+        if reserved:
+            self._engine_active_sessions[idx] += 1
+            self._group_active_sessions[group_id] = (
+                self._group_active_sessions.get(group_id, 0) + 1
+            )
         headers = {"X-SMG-Routing-Key": str(routing_key)}
         # Omit streaming=True so SGLang returns req_to_token_pool slots between
         # turns instead of deadlocking once concurrent sessions reach
         # max_running_requests. Multi-turn chaining uses session_params.rid.
-        opened = await client.async_post(
-            "/open_session",
-            {"capacity_of_str_len": self._capacity},
-            headers=headers,
-            timeout_s=self._generate_timeout_s,
-        )
-        if isinstance(opened, str) and opened:
-            return opened, client
-        if isinstance(opened, dict):
-            session_id = opened.get("session_id") or opened.get("id")
-            if session_id:
-                return str(session_id), client
-        raise RuntimeError(
-            f"SGLang /open_session did not return a session_id; got {opened!r}"
-        )
+        try:
+            opened = await client.async_post(
+                "/open_session",
+                {"capacity_of_str_len": self._capacity},
+                headers=headers,
+                timeout_s=self._generate_timeout_s,
+            )
+            session_id: Optional[str] = None
+            if isinstance(opened, str) and opened:
+                session_id = opened
+            elif isinstance(opened, dict):
+                raw = opened.get("session_id") or opened.get("id")
+                if raw:
+                    session_id = str(raw)
+            if not session_id:
+                raise RuntimeError(
+                    f"SGLang /open_session did not return a session_id; got {opened!r}"
+                )
+        except BaseException:
+            if reserved:
+                self._decrement_active_session(group_id, idx)
+            raise
+        if reserved:
+            self._live_engine_sessions[session_id] = (group_id, idx)
+        return session_id, client
 
     async def close_session(self, session: Any) -> None:
         """Close the engine-side SGLang session of one trajectory, best effort."""
@@ -205,6 +274,9 @@ class EngineSessionManager:
         session.pending_engine_session_close = False
         if engine_sid is None:
             return
+        tracked = self._live_engine_sessions.pop(engine_sid, None)
+        if tracked is not None:
+            self._decrement_active_session(*tracked)
         if client is None:
             client = self.client_for_group(session.group_id, allow_pin=False)
         if client is None:

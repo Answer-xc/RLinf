@@ -3413,3 +3413,150 @@ class TestMultimodalStreamingSession:
         assert result.version_start == [1]
         assert result.version_end == [2]
         assert result.is_end == [True]
+
+
+def test_engine_session_manager_spreads_groups_across_servers():
+    from rlinf.utils.http_client import InferenceHTTPClient
+    from rlinf.workers.rollout.session_server.engine_session import (
+        EngineSessionManager,
+    )
+
+    urls = [f"http://127.0.0.1:{30000 + i}" for i in range(6)]
+    managers = []
+    for server_idx in range(2):
+        mgr = EngineSessionManager(
+            capacity=1024,
+            generate_timeout_s=30.0,
+            keep_sessions_on_weight_sync=True,
+            log_warning=lambda _msg: None,
+            server_index=server_idx,
+            num_servers=2,
+        )
+        mgr.configure(
+            router_client=None,
+            engine_clients=[InferenceHTTPClient(u) for u in urls],
+        )
+        managers.append(mgr)
+
+    assigned = [
+        managers[group_id % 2].client_for_group(group_id).base_url
+        for group_id in range(6)
+    ]
+    assert set(assigned) == set(urls), (
+        f"Expected all 6 engines to receive a group across 2 servers, got {assigned}"
+    )
+
+    # Releasing a group makes its engine the least-loaded choice on next pin.
+    released_url = assigned[0]
+    managers[0].release_group(0)
+    next_url = managers[0].client_for_group(100).base_url
+    assert next_url == released_url, (
+        f"Expected released engine {released_url} to be reused, got {next_url}"
+    )
+
+
+def test_engine_session_manager_balances_by_active_sessions_and_rolls_back():
+    from rlinf.workers.rollout.session_server.engine_session import (
+        EngineSessionManager,
+    )
+
+    class _StubEngine:
+        def __init__(self, name: str, *, fail_open: bool = False):
+            self.name = name
+            self.fail_open = fail_open
+            self._counter = 0
+
+        async def async_post(self, path: str, body: dict, **_kwargs):
+            del body
+            if path == "/open_session":
+                if self.fail_open:
+                    raise RuntimeError("open failed")
+                self._counter += 1
+                return {"session_id": f"{self.name}-sid-{self._counter}"}
+            return {}
+
+    async def _run():
+        eng0 = _StubEngine("eng0")
+        eng1 = _StubEngine("eng1")
+        mgr = EngineSessionManager(
+            capacity=1024,
+            generate_timeout_s=30.0,
+            keep_sessions_on_weight_sync=True,
+            log_warning=lambda _msg: None,
+        )
+        mgr.configure(router_client=None, engine_clients=[eng0, eng1])
+
+        # Open 4 sessions for group 0 (-> eng0) and 4 for group 1 (-> eng1).
+        g0_sessions = []
+        for idx in range(4):
+            sid, cli = await mgr.open_session(0, idx)
+            assert cli is eng0
+            g0_sessions.append(
+                SimpleNamespace(
+                    group_id=0,
+                    engine_session_id=sid,
+                    engine_client=cli,
+                    last_engine_rid=None,
+                    pending_engine_session_close=False,
+                )
+            )
+        g1_sessions = []
+        for idx in range(4):
+            sid, cli = await mgr.open_session(1, idx)
+            assert cli is eng1
+            g1_sessions.append(
+                SimpleNamespace(
+                    group_id=1,
+                    engine_session_id=sid,
+                    engine_client=cli,
+                    last_engine_rid=None,
+                    pending_engine_session_close=False,
+                )
+            )
+        assert mgr._engine_active_sessions == [4, 4]
+        assert mgr._engine_active_groups == [1, 1]
+
+        # Close 3/4 trajectories in group 0 (1 straggler left on eng0, 4 on eng1).
+        for s in g0_sessions[:3]:
+            await mgr.close_session(s)
+        assert mgr._engine_active_sessions == [1, 4]
+        assert mgr._engine_active_groups == [1, 1]
+
+        # Group 2 must prefer eng0 (1 active session) over eng1 (4 active sessions),
+        # even though both still hold 1 active group.
+        sid2, cli2 = await mgr.open_session(2, 0)
+        assert cli2 is eng0
+        assert mgr._engine_active_sessions == [2, 4]
+        assert mgr._engine_active_groups == [2, 1]
+
+        # Failed /open_session rolls back its reserved active-session count.
+        eng0.fail_open = True
+        with pytest.raises(RuntimeError, match="open failed"):
+            await mgr.open_session(2, 1)
+        eng0.fail_open = False
+        assert mgr._engine_active_sessions == [2, 4]
+
+        # Releasing group 1 clears all remaining sessions without leaking, and a
+        # subsequent close_session on an already-released session does not underflow.
+        mgr.release_group(1)
+        assert mgr._engine_active_sessions == [2, 0]
+        await mgr.close_session(g1_sessions[0])
+        assert mgr._engine_active_sessions == [2, 0]
+
+        # Closing remaining sessions and releasing groups zeroes all counters.
+        await mgr.close_session(g0_sessions[3])
+        await mgr.close_session(
+            SimpleNamespace(
+                group_id=2,
+                engine_session_id=sid2,
+                engine_client=cli2,
+                last_engine_rid=None,
+                pending_engine_session_close=False,
+            )
+        )
+        mgr.release_group(0)
+        mgr.release_group(2)
+        assert mgr._engine_active_sessions == [0, 0]
+        assert mgr._engine_active_groups == [0, 0]
+
+    asyncio.run(_run())

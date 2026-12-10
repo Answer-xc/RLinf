@@ -239,6 +239,8 @@ class SessionServerWorker(Worker):
             generate_timeout_s=self._generate_timeout_s,
             keep_sessions_on_weight_sync=self._keep_sessions_on_weight_sync,
             log_warning=self.log_warning,
+            server_index=self._server_index,
+            num_servers=int(session_server_cfg.num_servers),
         )
         self._agent_output_channel: Optional[Channel] = None
         # Built by serve(), once the payload channels exist.

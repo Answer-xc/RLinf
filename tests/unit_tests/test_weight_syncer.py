@@ -3345,6 +3345,21 @@ class TestMegatronSGLangWeightSync:
         for name, value in options.items():
             assert args[name] == value
 
+    def test_sglang_forwards_schedule_policy_and_hicache_options(
+        self, sglang_args_worker
+    ):
+        options = {
+            "schedule_policy": "lpm",
+            "schedule_conservativeness": 0.3,
+            "radix_eviction_policy": "lru",
+            "enable_hierarchical_cache": True,
+            "hicache_write_policy": "write_back",
+            "hicache_ratio": 1.5,
+        }
+        args = sglang_args_worker(sglang_options=options)._build_server_args()
+        for name, value in options.items():
+            assert args[name] == value
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -33,6 +33,16 @@ from rlinf.utils.logging import get_logger
 _PARENT_WATCH_INTERVAL = 1.0
 
 
+def _strip_expandable_segments(alloc_conf: str) -> str:
+    """Remove ``expandable_segments`` from a ``PYTORCH_CUDA_ALLOC_CONF`` string."""
+    parts = [
+        part.strip()
+        for part in alloc_conf.split(",")
+        if part.strip() and not part.strip().lower().startswith("expandable_segments:")
+    ]
+    return ",".join(parts)
+
+
 def _ensure_no_proxy_for_localhost() -> None:
     """Make sure sglang's intra-node IPC never tunnels through a proxy."""
     local = "127.0.0.1,localhost,::1"
@@ -130,6 +140,16 @@ def _run_sglang_server(
 
     _ensure_no_proxy_for_localhost()
     os.environ.setdefault("FLASHINFER_DISABLE_VERSION_CHECK", "1")
+    if server_args_kwargs.get("enable_memory_saver", False):
+        # SGLang's TorchMemorySaver rejects expandable_segments, which the
+        # actor process may export globally for long-context FSDP2 training.
+        alloc_conf = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
+        if "expandable_segments" in alloc_conf.lower():
+            cleaned = _strip_expandable_segments(alloc_conf)
+            if cleaned:
+                os.environ["PYTORCH_CUDA_ALLOC_CONF"] = cleaned
+            else:
+                os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
 
     # Bypass user proxies for sglang's local HTTP calls; otherwise router
     # metadata discovery hangs.
@@ -355,7 +375,24 @@ class SGLangServerProcess:
             },
             daemon=False,
         )
-        proc.start()
+        # Strip expandable_segments around spawn when enable_memory_saver=True so
+        # the child never sees it during module import before _run_sglang_server runs.
+        prev_alloc_conf = None
+        restore_alloc_conf = False
+        if server_kwargs.get("enable_memory_saver", False):
+            prev_alloc_conf = os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
+            if prev_alloc_conf and "expandable_segments" in prev_alloc_conf.lower():
+                restore_alloc_conf = True
+                cleaned = _strip_expandable_segments(prev_alloc_conf)
+                if cleaned:
+                    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = cleaned
+                else:
+                    os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+        try:
+            proc.start()
+        finally:
+            if restore_alloc_conf and prev_alloc_conf is not None:
+                os.environ["PYTORCH_CUDA_ALLOC_CONF"] = prev_alloc_conf
         # We hand the write end to the child; close ours so the read end
         # signals EOF if the child dies before sending anything.
         child_pipe.close()

@@ -57,6 +57,193 @@ from .io_struct import (
 logger.setLevel(logging.WARNING)
 
 
+def patch_sglang_session_mrope_merge() -> None:
+    """Fix SGLang's multi-turn multimodal session M-RoPE merging and extend slicing.
+
+    SGLang's ``MultimodalInputs.merge`` concatenates ``mrope_positions`` without
+    accounting for intermediate generated tokens or shifting the new turn's
+    positions by the prior offset, and concatenates ``mrope_position_delta`` along
+    dim 0 instead of summing deltas. On turn 2+ of a multimodal session with
+    M-RoPE (e.g. Qwen3.5/Qwen3.8), ``_compute_mrope_positions_extend`` then gets
+    an empty slice and falls back to the 1-token decode helper with a multi-element
+    delta tensor, crashing ``EagerRunner.load_batch``.
+    """
+    try:
+        from sglang.srt.managers.schedule_batch import Req
+        from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    except ImportError:
+        return
+
+    if not getattr(Req.extend_image_inputs, "_rlinf_mrope_merge_patched", False):
+        orig_extend_image_inputs = Req.extend_image_inputs
+
+        @wraps(orig_extend_image_inputs)
+        def _extend_image_inputs_with_mrope(self, image_inputs):
+            prev = self.multimodal_inputs
+            other = image_inputs
+            if other is None:
+                return orig_extend_image_inputs(self, image_inputs)
+
+            total_len = len(self.origin_input_ids)
+            other_mrope = getattr(other, "mrope_positions", None)
+            other_delta = getattr(other, "mrope_position_delta", None)
+
+            if prev is None:
+                if (
+                    other_mrope is not None
+                    and other_mrope.ndim == 2
+                    and other_mrope.shape[0] == 3
+                    and 0 < other_mrope.shape[1] < total_len
+                ):
+                    prefix_len = total_len - other_mrope.shape[1]
+                    prefix_pos = (
+                        torch.arange(
+                            prefix_len,
+                            dtype=other_mrope.dtype,
+                            device=other_mrope.device,
+                        )
+                        .unsqueeze(0)
+                        .expand(3, -1)
+                    )
+                    other.mrope_positions = torch.cat(
+                        [prefix_pos, other_mrope + prefix_len], dim=1
+                    )
+                return orig_extend_image_inputs(self, image_inputs)
+
+            prev_mrope = getattr(prev, "mrope_positions", None)
+            prev_delta = getattr(prev, "mrope_position_delta", None)
+            if (
+                prev_mrope is not None
+                and other_mrope is not None
+                and prev_mrope.ndim == 2
+                and other_mrope.ndim == 2
+                and prev_mrope.shape[0] == 3
+                and other_mrope.shape[0] == 3
+            ):
+                new_len = other_mrope.shape[1]
+                prefix_len = total_len - new_len
+                if prefix_len >= 0:
+                    prev_len = prev_mrope.shape[1]
+                    dtype = prev_mrope.dtype
+                    device = prev_mrope.device
+                    other_mrope_cast = other_mrope.to(dtype=dtype, device=device)
+
+                    if prev_len > prefix_len:
+                        prev_slice = prev_mrope[:, :prefix_len]
+                        next_pos = (
+                            int(prev_slice.max().item()) + 1 if prefix_len > 0 else 0
+                        )
+                        prev_delta_val = next_pos - prefix_len
+                        parts = [prev_slice, other_mrope_cast + next_pos]
+                    else:
+                        if prev_delta is not None and prev_delta.numel() == 1:
+                            prev_delta_val = int(prev_delta.item())
+                        else:
+                            prev_max = (
+                                int(prev_mrope.max().item()) + 1 if prev_len > 0 else 0
+                            )
+                            prev_delta_val = prev_max - prev_len
+                        gap_len = prefix_len - prev_len
+                        parts = [prev_mrope]
+                        if gap_len > 0:
+                            gap_pos = (
+                                (
+                                    torch.arange(
+                                        prev_len, prefix_len, dtype=dtype, device=device
+                                    )
+                                    + prev_delta_val
+                                )
+                                .unsqueeze(0)
+                                .expand(3, -1)
+                            )
+                            parts.append(gap_pos)
+                        next_pos = prefix_len + prev_delta_val
+                        parts.append(other_mrope_cast + next_pos)
+
+                    merged_mrope = torch.cat(parts, dim=1)
+                    if other_delta is not None and other_delta.numel() == 1:
+                        new_delta_val = prev_delta_val + int(other_delta.item())
+                    else:
+                        new_delta_val = int(merged_mrope.max().item()) + 1 - total_len
+
+                    delta_dtype = prev_delta.dtype if prev_delta is not None else dtype
+                    delta_device = (
+                        prev_delta.device if prev_delta is not None else device
+                    )
+                    merged_delta = torch.full(
+                        (1, 1),
+                        new_delta_val,
+                        dtype=delta_dtype,
+                        device=delta_device,
+                    )
+
+                    # Skip SGLang's broken mrope torch.cat inside merge().
+                    prev.mrope_positions = None
+                    prev.mrope_position_delta = None
+                    try:
+                        orig_extend_image_inputs(self, image_inputs)
+                    finally:
+                        prev.mrope_positions = merged_mrope
+                        prev.mrope_position_delta = merged_delta
+                        if hasattr(prev, "mrope_position_delta_repeated_cache"):
+                            prev.mrope_position_delta_repeated_cache = None
+                    return
+
+            return orig_extend_image_inputs(self, image_inputs)
+
+        _extend_image_inputs_with_mrope._rlinf_mrope_merge_patched = True
+        Req.extend_image_inputs = _extend_image_inputs_with_mrope
+
+    orig_compute_extend = getattr(ForwardBatch, "_compute_mrope_positions_extend", None)
+    if orig_compute_extend is not None and not getattr(
+        orig_compute_extend, "_rlinf_mrope_extend_patched", False
+    ):
+
+        @wraps(orig_compute_extend)
+        def _compute_mrope_positions_extend_safe(self, model_runner, batch):
+            mm_inputs = batch.multimodal_inputs
+            extend_lens = batch.extend_lens
+            prefix_lens = batch.prefix_lens
+            for batch_idx, mm_input in enumerate(mm_inputs):
+                if mm_input is None or mm_input.mrope_positions is None:
+                    continue
+                need_end = int(prefix_lens[batch_idx]) + int(extend_lens[batch_idx])
+                have_len = mm_input.mrope_positions.shape[1]
+                if have_len < need_end:
+                    delta = mm_input.mrope_position_delta
+                    if delta is not None and delta.numel() == 1:
+                        delta_val = int(delta.item())
+                    else:
+                        prev_max = (
+                            int(mm_input.mrope_positions.max().item()) + 1
+                            if have_len > 0
+                            else 0
+                        )
+                        delta_val = prev_max - have_len
+                    tail = (
+                        (
+                            torch.arange(
+                                have_len,
+                                need_end,
+                                dtype=mm_input.mrope_positions.dtype,
+                                device=mm_input.mrope_positions.device,
+                            )
+                            + delta_val
+                        )
+                        .unsqueeze(0)
+                        .expand(3, -1)
+                    )
+                    mm_input.mrope_positions = torch.cat(
+                        [mm_input.mrope_positions, tail], dim=1
+                    )
+            return orig_compute_extend(self, model_runner, batch)
+
+        _compute_mrope_positions_extend_safe._rlinf_mrope_extend_patched = True
+        ForwardBatch._compute_mrope_positions_extend = (
+            _compute_mrope_positions_extend_safe
+        )
+
+
 def patch_glm4_moe_lite_shared_expert_tp1():
     """Backport the sglang fix for GLM-4.7-Flash's MoE block.
 
@@ -152,6 +339,7 @@ class Scheduler(_Scheduler):
     def __init__(self, *args, **kwargs):
         # Must run before super().__init__, which builds the model.
         patch_glm4_moe_lite_shared_expert_tp1()
+        patch_sglang_session_mrope_merge()
         super().__init__(*args, **kwargs)
         # `TpModelWorkerClient` is used when ServerArgs.enable_overlap=True, and it has 'worker' attribute.
         # But in early SGLang version, `TpModelWorker` doesn't have 'worker' attribute.

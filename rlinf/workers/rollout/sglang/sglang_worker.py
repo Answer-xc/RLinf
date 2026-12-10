@@ -262,7 +262,13 @@ class SGLangWorker(Worker):
             if name in (
                 "mm_enable_dp_encoder",
                 "disable_radix_cache",
-            ) or name.startswith(("speculative_", "mamba_")):
+                "sampling_backend",
+                "kv_cache_dtype",
+                "schedule_policy",
+                "schedule_conservativeness",
+                "radix_eviction_policy",
+                "enable_hierarchical_cache",
+            ) or name.startswith(("speculative_", "mamba_", "hicache_")):
                 version_dependent_args[name] = value
         max_mamba_cache_size = self._cfg_rollout.sglang.get(
             "max_mamba_cache_size", None
