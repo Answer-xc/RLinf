@@ -1,0 +1,144 @@
+# Single-node 8x NVIDIA H200 (141 GiB) PEAR Stage 3 config aligned 1:1 with
+# PR #1883's 1-node 8xB200 recipe (libero_spatial_grpo_pear_sglang_b200_1node.yaml)
+# and mit-han-lab/pear pickup_align_all (general_pickup + align_blocks, 328
+# deterministic layouts across layout_set 0/1/2, 160K response budget).
+#
+# Layout (1 node, 8x H200):
+#   - actor (FSDP2 + StreamedAdamW + pinned activation offload, Qwen3.8-27B): GPUs 6-7
+#     (pure CUDA only; 256 GiB/rank pinned pool with 8 GiB slabs fits all 64 layers'
+#     160K FP32 residuals without falling back to pageable copies)
+#   - rollout + robodojo sim colocated: GPUs 0-5
+#     * 3 x SGLang TP2 replicas on (0,1), (2,3), (4,5) (gpu_memory_utilization=0.62,
+#       max_mamba_cache_size=160, schedule_policy=lpm, hierarchical cache write_back
+#       hicache_ratio=0.8: ~1.58M GPU + ~1.27M host = ~2.85M pure BF16 KV tokens/replica)
+#     * 6 x Cohort-8 = 48 envs (3 cohorts/GPU on Vulkan-healthy GPUs 3 and 4; on a
+#       host where all rollout GPUs have healthy Vulkan, spread across 0-5 with
+#       cohorts_per_gpu=2, num_cohorts=12 and raise gpu_memory_utilization accordingly)
+#     * 1 SessionServer worker with global active-session visibility across all
+#       3 TP2 replicas (avoids cross-server blind routing skew)
+
+defaults:
+  - pear_stage3_libero_robodojo
+  - _self_
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor: 6-7
+    rollout: 0-5
+    reward: 0-5
+
+runner:
+  experiment_name: "pear_stage3_robodojo_pickup_align_8h200"
+  logger:
+    experiment_name: "pear_stage3_robodojo_pickup_align_8h200"
+  max_epochs: 100
+  max_steps: 100
+  save_interval: 1
+  max_ckpt_to_keep: 2
+  seq_length: 163840
+
+data:
+  task_suite_name: "pickup_align_all"
+  seeds_path: null
+  rollout_batch_size: 8
+
+algorithm:
+  group_size: 8
+  sampling_params:
+    max_new_tokens: 160000
+
+agentloop:
+  max_turns: null
+  tokens_per_image_estimate: 300
+  max_actor_accept_staleness: 4
+
+rollout_buffer:
+  # 24 groups x 8 trajectories = 192 inflight slots; 6 groups run concurrently
+  # across the 6 balanced cohorts (48 active trajectories, 16/TP2 replica) while
+  # the rest wait in the zero-VRAM bucket queue so no cohort goes idle.
+  max_inflight_groups: 24
+  max_buffered_groups: 32
+  max_dropped_groups_per_step: 100000
+  progress_log_interval: 10
+  persist_dir: "${runner.output_dir}/${runner.experiment_name}/rollout_buffer_persist"
+  persist_shared_fs: True
+
+session_server:
+  # Single SessionServer keeps global active-session visibility across all 3 TP2
+  # engines so active RoboDojo cohorts never pile onto one replica.
+  num_servers: 1
+  payload_shards: 2
+  generate_timeout_s: 3600.0
+  max_pending_payload_bytes: 21474836480
+
+tools:
+  embodied_env:
+    max_concurrent_envs: 256
+    robodojo:
+      tasks: ["general_pickup", "align_blocks"]
+      layout_sets: [0, 1, 2]
+      gpu_ids: [3, 4]
+      cohorts_per_gpu: 3
+      num_cohorts: 6
+      cohort_size: 8
+      # Coalesce ready actions briefly before flushing a partial cohort batch so
+      # fast trajectories do not stall behind one long-thinking sibling.
+      step_coalesce_s: 0.5
+      # Defaults to ROBODOJO_ASSETS_ROOT env var and the active Python interpreter when null.
+      assets_path: null
+      python_interpreter_path: null
+      use_mps: false
+      png_compress_level: 1
+      eager_reset: false
+      task_config:
+        env_cfg_type: "arx_x5"
+        headless: true
+        random: false
+        use_fabric: true
+        slim_physx: true
+        use_batched_ik: true
+        max_episode_steps: null
+
+rollout:
+  tensor_parallel_size: 2
+  gpu_memory_utilization: 0.62
+  max_running_requests: 64
+  cuda_graph_max_bs: 64
+  sglang:
+    max_mamba_cache_size: 160
+    schedule_policy: lpm
+    # Multi-turn RoboDojo passes remaining episode budget (up to 160K) as
+    # max_new_tokens while each turn generates ~7K; 0.3 prevents post-retract
+    # admission lockup from over-reserving KV for the full episode budget.
+    schedule_conservativeness: 0.3
+    enable_hierarchical_cache: True
+    hicache_write_policy: write_back
+    hicache_ratio: 0.8
+    use_torch_compile: False
+    torch_compile_max_bs: 64
+    reasoning_effort: xhigh
+    response_budget: 160000
+  router:
+    request_timeout_secs: 3600
+  model:
+    embodiment: "robodojo"
+    reasoning_effort: xhigh
+    max_new_tokens: 160000
+
+actor:
+  model:
+    embodiment: "robodojo"
+    encoder_seq_length: 163840
+    reasoning_effort: xhigh
+    max_new_tokens: 160000
+  optim:
+    streamed_adamw: True
+    streamed_adamw_chunk_bytes: 536870912
+  fsdp_config:
+    activation_cpu_offload: True
+    activation_cpu_offload_pin_memory: True
+    activation_cpu_offload_gpu_limit_gb: 0.0
+    # 256 GiB/rank with 8 GiB default slabs holds 64 layers of 160K FP32
+    # residuals (~200 GiB) in pinned memory with zero pageable fallback.
+    activation_cpu_offload_pinned_pool_gb: 256.0
