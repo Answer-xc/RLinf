@@ -3062,6 +3062,71 @@ def test_pinned_pool_default_cap_prefers_node_local_world_size(monkeypatch):
     assert pool.max_pool_bytes == expected
 
 
+def test_pinned_pool_default_slab_scales_for_long_context_fp32_residuals():
+    from rlinf.hybrid_engines.fsdp.utils import PinnedActivationPool
+
+    gib = 1024**3
+    # Small pools keep proportional slab sizes; 64-256 GiB pools scale up to
+    # 8 GiB so 160k-256k fp32 residuals (3.1-5.0 GiB) stay in pinned slabs.
+    assert PinnedActivationPool.default_slab_bytes(16 * gib) == 1 * gib
+    assert PinnedActivationPool.default_slab_bytes(32 * gib) == 2 * gib
+    assert PinnedActivationPool.default_slab_bytes(64 * gib) == 4 * gib
+    assert PinnedActivationPool.default_slab_bytes(128 * gib) == 8 * gib
+    assert PinnedActivationPool.default_slab_bytes(256 * gib) == 8 * gib
+
+    class _VirtualSlabStorage:
+        """Zero-copy fake byte storage so multi-GiB packing logic runs on CPU."""
+
+        def __init__(self, num_bytes: int):
+            self._num_bytes = num_bytes
+
+        def numel(self) -> int:
+            return self._num_bytes
+
+        def __getitem__(self, item: slice):
+            span = item.stop - item.start
+
+            class _FakeView:
+                def view(self, arg):
+                    if isinstance(arg, torch.dtype):
+                        self.dtype = arg
+                    else:
+                        self.shape = arg
+                    return self
+
+            v = _FakeView()
+            v.nbytes = span
+            return v
+
+    pool = PinnedActivationPool(
+        max_pool_bytes=256 * gib,
+        slab_allocator=_VirtualSlabStorage,
+    )
+    assert pool.slab_bytes == 8 * gib
+    # 64 layers of [1, 163840, 5120] fp32 residuals (~3.125 GiB each) pack
+    # 2 per 8 GiB slab across 32 slabs with zero pageable fallbacks.
+    leases = []
+    for _ in range(64):
+        alloc = pool.try_allocate(torch.Size([1, 163840, 5120]), torch.float32)
+        assert alloc is not None
+        slab, view = alloc
+        assert view.dtype == torch.float32
+        assert view.shape == torch.Size([1, 163840, 5120])
+        leases.append(slab)
+    assert pool.alloc_hits == 64
+    assert pool.alloc_fallbacks == 0
+    assert pool.allocated_slabs == 32
+    assert pool.allocated_bytes == 256 * gib
+    for slab in leases:
+        pool.release_slab_lease(slab)
+
+    # A 256k fp32 residual (5.0 GiB) also fits in an 8 GiB slab.
+    alloc_256k = pool.try_allocate(torch.Size([1, 262144, 5120]), torch.float32)
+    assert alloc_256k is not None
+    assert pool.alloc_fallbacks == 0
+    pool.release_slab_lease(alloc_256k[0])
+
+
 def test_pinned_pool_clear_preserves_leased_slab_accounting_and_syncs_free_slabs():
     from unittest.mock import MagicMock
 
@@ -3438,6 +3503,8 @@ def test_fp32_head_logprobs_entropy_mixed_dtype_and_needs_input_grad():
     num_tokens, hidden_dim, vocab = 10, 12, 23
     temperature = 1.25
     ids = torch.randint(0, vocab, (num_tokens, 3))
+    # Mirror score centering where the sampled target id repeats inside top-K.
+    ids[:, 1] = ids[:, 0]
 
     # 1. Entropy-only backward (grad_log_probs is None).
     h_ref = torch.randn(num_tokens, hidden_dim, requires_grad=True)

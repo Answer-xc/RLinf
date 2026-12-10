@@ -122,12 +122,7 @@ class Fp32HeadLogProbs(torch.autograd.Function):
                     probs
                 ).mul_(grad_entropy[rows, None])
             if grad_log_probs_f32 is not None:
-                for column in range(ids.shape[1]):
-                    grad_logits.scatter_add_(
-                        1,
-                        ids[rows, column, None],
-                        grad_log_probs_f32[rows, column, None],
-                    )
+                grad_logits.scatter_add_(1, ids[rows], grad_log_probs_f32[rows])
             grad_logits = grad_logits.div_(ctx.temperature)
             if hidden_states.dtype == weight.dtype:
                 grad_logits = grad_logits.to(hidden_states.dtype)

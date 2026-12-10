@@ -1748,7 +1748,9 @@ class PinnedActivationPool:
 
     SLAB_ALIGNMENT = 256
     DEFAULT_POOL_CAP_BYTES = 128 * (1024**3)
-    DEFAULT_SLAB_MAX_BYTES = 2 * (1024**3)
+    # 8 GiB fits 160k-256k fp32 residual tensors (3.1-5.0 GiB) without
+    # falling back to blocking pageable copies.
+    DEFAULT_SLAB_MAX_BYTES = 8 * (1024**3)
     DEFAULT_SLAB_MIN_BYTES = 64 * (1024**2)
 
     @classmethod
